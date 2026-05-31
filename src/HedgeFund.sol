@@ -1,331 +1,596 @@
 // SPDX-License-Identifier: BUSL-1.1
-pragma solidity 0.8.30;
+pragma solidity 0.8.26;
 
-import {Queue} from "./Queue.sol";
-import {ERC20} from "openzeppelin-contracts/contracts/token/ERC20/ERC20.sol";
-import {IERC20, IERC20Metadata} from "openzeppelin-contracts/contracts/token/ERC20/extensions/IERC20Metadata.sol";
-import {SafeERC20} from "openzeppelin-contracts/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Ownable} from "openzeppelin-contracts/contracts/access/Ownable.sol";
-import {ReentrancyGuardTransient} from "openzeppelin-contracts/contracts/utils/ReentrancyGuardTransient.sol";
-import {Math} from "openzeppelin-contracts/contracts/utils/math/Math.sol";
-import {SafeCast} from "openzeppelin-contracts/contracts/utils/math/SafeCast.sol";
-import {Pausable} from "openzeppelin-contracts/contracts/utils/Pausable.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC4626} from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {IERC7540Deposit, IERC7540Operator, IERC7540Redeem} from "forge-std/interfaces/IERC7540.sol";
+import {IERC7575} from "forge-std/interfaces/IERC7575.sol";
+import {IERC165} from "forge-std/interfaces/IERC165.sol";
 
 /// @title Altitude Hedge Fund
-contract HedgeFund is ERC20, Ownable, Pausable, ReentrancyGuardTransient {
+/// @notice Async deposit and redeem vault settled by owner-priced epochs.
+contract HedgeFund is ERC4626, Ownable, ReentrancyGuard, IERC7540Deposit, IERC7540Redeem {
     using SafeERC20 for IERC20;
 
-    enum Action {
-        Deposit,
-        Withdraw
-    }
+    uint256 public constant PRICE_SCALE = 1e18;
+    uint256 public constant BPS = 10_000;
+    uint256 public constant MIN_SHARE_PRICE = 1e12;
+    uint256 public constant MAX_PRICE_CHANGE_BPS = 5_000;
 
-    struct QueuePosition {
-        uint256 amount;
-        uint64 epoch;
-        Action action;
-    }
+    uint256 public currentEpoch;
+    uint256 public sharePrice = PRICE_SCALE;
+    uint256 public depositLimit = type(uint256).max;
+    address public liquidityVault;
 
-    struct Epoch {
-        uint256 sharePrice;
-        uint32 timestamp;
-    }
+    uint256 public pendingDepositAssets;
+    uint256 public totalPendingRedeemShares;
+    uint256 public totalClaimableDepositShares;
+    uint256 public totalClaimableRedeemAssets;
+    uint256 public pendingLiquidityAssets;
 
-    struct FeeBreakdown {
-        uint256 managementAssets;
-        uint256 performanceAssets;
-        uint256 managementShares;
-        uint256 performanceShares;
-    }
+    mapping(address controller => uint256[] epochs) private _userDepositEpochs;
+    mapping(address controller => uint256 idx) private _userDepositIndex;
+    mapping(address controller => uint256[] epochs) private _userRedeemEpochs;
+    mapping(address controller => uint256 idx) private _userRedeemIndex;
 
+    mapping(address controller => mapping(address operator => bool)) public override isOperator;
+    mapping(uint256 epoch => uint256 price) public epochPrice;
+    mapping(uint256 epoch => uint256 assets) public epochDepositAssets;
+    mapping(uint256 epoch => uint256 shares) public epochDepositShares;
+    mapping(uint256 epoch => uint256 shares) public epochRedeemShares;
+    mapping(uint256 epoch => uint256 assets) public epochRedeemAssets;
+
+    mapping(uint256 epoch => mapping(address controller => uint256 assets)) private _depositAssets;
+    mapping(uint256 epoch => mapping(address controller => uint256 shares)) private _redeemShares;
+
+    error AsyncDeposit();
+    error AsyncRedeem();
+    error DepositLimitExceeded();
+    error EmptyEpoch();
+    error NotRequestOwner();
+    error NotOperator();
+    error PriceDeviationTooLarge();
     error ZeroAmount();
     error ZeroAddress();
-    error InvalidAssetDecimals(uint8 decimals);
-    error FeeTooHigh();
     error InvalidSharePrice();
-    error DepositHardcapExceeded(uint256 hardcap, uint256 nextTotal);
 
-    event DepositQueued(address indexed user, uint256 indexed tokenId, uint256 assets, uint64 epoch);
-    event WithdrawQueued(address indexed user, uint256 indexed tokenId, uint256 shares, uint64 epoch);
-    event DepositClaimed(
-        address indexed user, uint256 indexed tokenId, uint256 assets, uint256 mintedShares, uint64 epoch
-    );
-    event WithdrawClaimed(
-        address indexed user, uint256 indexed tokenId, uint256 shares, uint256 returnedAssets, uint64 epoch
-    );
-    event FeesUpdated(uint64 managementFeeWad, uint64 performanceFeeWad);
-    event EpochContributed(
-        uint64 indexed epoch,
-        uint256 nav,
+    event SharePriceUpdated(uint256 sharePrice);
+    event DepositLimitUpdated(uint256 depositLimit);
+    event LiquidityVaultUpdated(address liquidityVault);
+    event LiquidityAssetsClaimed(address indexed liquidityVault, uint256 assets);
+    event DepositRequestCanceled(address indexed controller, uint256 indexed requestId, uint256 assets);
+    event RedeemRequestCanceled(address indexed controller, uint256 indexed requestId, uint256 shares);
+    event EpochSettled(
+        uint256 indexed epoch,
         uint256 sharePrice,
-        uint256 highWaterMark,
-        uint32 timestamp,
-        int256 ownerDelta,
-        uint256 managementFeeAssets,
-        uint256 performanceFeeAssets,
-        uint256 managementFeeShares,
-        uint256 performanceFeeShares
+        uint256 depositAssets,
+        uint256 depositShares,
+        uint256 redeemShares,
+        uint256 redeemAssets
     );
-    event DepositHardcapUpdated(uint256 hardcap);
 
-    uint256 private constant PRICE_SCALE = 1e18;
-    uint256 private constant YEAR = 365 days;
-    uint256 private constant MAX_MANAGEMENT_INTERVAL = 365 days;
-    uint256 private immutable ASSET_SCALE_PRICE_SCALE;
-
-    Queue public immutable QUEUE;
-    IERC20 public immutable ASSET;
-
-    uint64 public currentEpoch;
-    uint64 public managementFeeWad;
-    uint64 public performanceFeeWad;
-
-    uint256 public highWaterMark;
-    uint256 public pendingDeposits;
-    uint256 public pendingWithdraw;
-    uint256 public withdrawReserveAssets;
-    uint256 public depositHardcap;
-
-    mapping(uint256 => QueuePosition) public positions;
-    mapping(uint64 => Epoch) public epochs;
-
-    constructor(
-        address owner_,
-        address asset_,
-        string memory shareName_,
-        string memory shareSymbol_,
-        string memory queueName_,
-        string memory queueSymbol_
-    ) ERC20(shareName_, shareSymbol_) Ownable(owner_) {
-        if (owner_ == address(0) || asset_ == address(0)) revert ZeroAddress();
-
-        ASSET = IERC20(asset_);
-        uint8 decimals_ = IERC20Metadata(asset_).decimals();
-        if (decimals_ > 18) revert InvalidAssetDecimals(decimals_);
-        ASSET_SCALE_PRICE_SCALE = PRICE_SCALE * 10 ** (18 - decimals_);
-
-        QUEUE = new Queue(queueName_, queueSymbol_);
-        managementFeeWad = 2e16; // 2%
-        performanceFeeWad = 2e17; // 20%
-        highWaterMark = PRICE_SCALE;
-        epochs[0] = Epoch({sharePrice: PRICE_SCALE, timestamp: SafeCast.toUint32(block.timestamp)});
+    constructor(address owner_, address asset_, string memory name_, string memory symbol_)
+        ERC20(name_, symbol_)
+        ERC4626(IERC20(asset_))
+        Ownable(owner_)
+    {
+        if (asset_ == address(0)) revert ZeroAddress();
+        liquidityVault = owner_;
     }
 
-    /// @notice Owner may tune fee rates (expressed in WAD).
-    function setFees(uint64 managementFeeWad_, uint64 performanceFeeWad_) external onlyOwner {
-        if (managementFeeWad_ > 1e17 || performanceFeeWad_ > 5e17) revert FeeTooHigh();
-        if (managementFeeWad_ == 0 || performanceFeeWad_ == 0) revert ZeroAmount();
-
-        managementFeeWad = managementFeeWad_;
-        performanceFeeWad = performanceFeeWad_;
-
-        emit FeesUpdated(managementFeeWad_, performanceFeeWad_);
+    function setOperator(address operator, bool approved) external override returns (bool) {
+        if (operator == address(0)) revert ZeroAddress();
+        isOperator[msg.sender][operator] = approved;
+        emit OperatorSet(msg.sender, operator, approved);
+        return true;
     }
 
-    /// @notice Owner may pause new deposits.
-    function pauseDeposits() external onlyOwner {
-        _pause();
+    function setDepositLimit(uint256 limit) external onlyOwner {
+        depositLimit = limit;
+        emit DepositLimitUpdated(limit);
     }
 
-    /// @notice Owner resumes deposits.
-    function unpauseDeposits() external onlyOwner {
-        _unpause();
+    function setLiquidityVault(address vault) external onlyOwner {
+        if (vault == address(0)) revert ZeroAddress();
+        liquidityVault = vault;
+        emit LiquidityVaultUpdated(vault);
     }
 
-    /// @notice Owner may update the deposit hardcap (0 disables the cap).
-    function setDepositHardcap(uint256 hardcap) external onlyOwner {
-        depositHardcap = hardcap;
-        emit DepositHardcapUpdated(hardcap);
-    }
-
-    /// @notice Queue an asset deposit.
-    function deposit(uint256 assets) external nonReentrant whenNotPaused {
+    function claimLiquidityAssets() external nonReentrant returns (uint256 assets) {
+        if (msg.sender != liquidityVault) revert NotOperator();
+        assets = pendingLiquidityAssets;
         if (assets == 0) revert ZeroAmount();
-        uint64 epochId = currentEpoch + 1;
-        _executeClaim(msg.sender);
-
-        uint256 hardcap = depositHardcap;
-        if (hardcap != 0) {
-            uint256 nextTotal = pendingDeposits + assets;
-            if (nextTotal > hardcap) revert DepositHardcapExceeded(hardcap, nextTotal);
-        }
-
-        ASSET.safeTransferFrom(msg.sender, address(this), assets);
-        uint256 tokenId = QUEUE.mint(msg.sender);
-
-        positions[tokenId] = QueuePosition({amount: assets, epoch: epochId, action: Action.Deposit});
-        pendingDeposits += assets;
-
-        emit DepositQueued(msg.sender, tokenId, assets, epochId);
+        pendingLiquidityAssets = 0;
+        IERC20(asset()).safeTransfer(msg.sender, assets);
+        emit LiquidityAssetsClaimed(msg.sender, assets);
     }
 
-    /// @notice Queue a share redemption.
-    function withdraw(uint256 shares) external nonReentrant {
+    // --- Deposit & Redeem Requests ---
+
+    function requestDeposit(uint256 assets) external returns (uint256) {
+        return requestDeposit(assets, msg.sender, msg.sender);
+    }
+
+    function requestDeposit(uint256 assets, address controller, address owner_)
+        public
+        override
+        nonReentrant
+        returns (uint256 requestId)
+    {
+        if (assets == 0) revert ZeroAmount();
+        if (controller == address(0) || owner_ == address(0)) revert ZeroAddress();
+        if (msg.sender != owner_ || controller != owner_) revert NotRequestOwner();
+        if (assets > maxRequestDeposit(controller)) revert DepositLimitExceeded();
+
+        requestId = currentEpoch + 1;
+        IERC20(asset()).safeTransferFrom(owner_, address(this), assets);
+        if (_depositAssets[requestId][controller] == 0) _pushDepositRequest(controller, requestId);
+        _depositAssets[requestId][controller] += assets;
+        epochDepositAssets[requestId] += assets;
+        pendingDepositAssets += assets;
+        emit DepositRequest(controller, owner_, requestId, msg.sender, assets);
+    }
+
+    function cancelDepositRequest(uint256 id) external returns (uint256) {
+        return cancelDepositRequest(id, msg.sender);
+    }
+
+    function cancelDepositRequest(uint256 id, address controller) public nonReentrant returns (uint256 assets) {
+        _checkOperator(controller);
+        if (epochPrice[id] != 0) revert ZeroAmount();
+        assets = _depositAssets[id][controller];
+        if (assets == 0) revert ZeroAmount();
+
+        _depositAssets[id][controller] = 0;
+        epochDepositAssets[id] -= assets;
+        pendingDepositAssets -= assets;
+        _advanceFirstDepositRequest(controller);
+        IERC20(asset()).safeTransfer(controller, assets);
+        emit DepositRequestCanceled(controller, id, assets);
+    }
+
+    function claimDeposit(uint256 id) external returns (uint256) {
+        return claimDeposit(id, msg.sender, msg.sender);
+    }
+
+    function claimDeposit(uint256 id, address r, address c) public nonReentrant returns (uint256 s) {
+        (, s) = _claimDeposit(id, _depositAssets[id][c], false, r, c);
+    }
+
+    function requestRedeem(uint256 shares) external returns (uint256) {
+        return requestRedeem(shares, msg.sender, msg.sender);
+    }
+
+    function requestRedeem(uint256 shares, address controller, address owner_)
+        public
+        override
+        nonReentrant
+        returns (uint256 requestId)
+    {
         if (shares == 0) revert ZeroAmount();
-        uint64 epochId = currentEpoch + 1;
-        _executeClaim(msg.sender);
+        if (controller == address(0) || owner_ == address(0)) revert ZeroAddress();
+        if (controller != owner_) revert NotRequestOwner();
+        if (msg.sender != owner_ && !isOperator[owner_][msg.sender]) _spendAllowance(owner_, msg.sender, shares);
 
-        _transfer(msg.sender, address(this), shares);
-        uint256 tokenId = QUEUE.mint(msg.sender);
-
-        positions[tokenId] = QueuePosition({amount: shares, epoch: epochId, action: Action.Withdraw});
-        pendingWithdraw += shares;
-
-        emit WithdrawQueued(msg.sender, tokenId, shares, epochId);
+        requestId = currentEpoch + 1;
+        _transfer(owner_, address(this), shares);
+        _requestRedeem(requestId, controller, shares);
     }
 
-    /// @notice Claim every matured queue position.
-    function claim() external nonReentrant returns (uint256 shares, uint256 assets) {
-        (shares, assets) = _executeClaim(msg.sender);
+    function cancelRedeemRequest(uint256 id) external returns (uint256) {
+        return cancelRedeemRequest(id, msg.sender);
     }
 
-    /// @notice Preview share price, owner cashflow and the next high-water mark.
-    function preview(uint256 nav)
-        external
-        view
-        returns (uint256 sharePrice, int256 delta, uint256 nextHighWaterMark, FeeBreakdown memory fees)
+    function cancelRedeemRequest(uint256 id, address controller) public nonReentrant returns (uint256 shares) {
+        _checkOperator(controller);
+        if (epochPrice[id] != 0) revert ZeroAmount();
+        shares = _redeemShares[id][controller];
+        if (shares == 0) revert ZeroAmount();
+
+        _redeemShares[id][controller] = 0;
+        epochRedeemShares[id] -= shares;
+        totalPendingRedeemShares -= shares;
+        _advanceFirstRedeemRequest(controller);
+        _transfer(address(this), controller, shares);
+        emit RedeemRequestCanceled(controller, id, shares);
+    }
+
+    function requestRedeemClaimableDeposit(uint256 depId, uint256 shares) external returns (uint256) {
+        return requestRedeemClaimableDeposit(depId, shares, msg.sender);
+    }
+
+    function requestRedeemClaimableDeposit(uint256 depId, uint256 shares, address controller)
+        public
+        nonReentrant
+        returns (uint256 requestId)
     {
-        (sharePrice, delta, fees, nextHighWaterMark) = _sharePriceAndDelta(nav);
+        _checkOperator(controller);
+        uint256 price = epochPrice[depId];
+        if (price == 0) revert ZeroAmount();
+
+        uint256 assets = _depositAssets[depId][controller];
+        uint256 maxShares = Math.mulDiv(assets, PRICE_SCALE, price);
+        if (shares == 0 || shares > maxShares) revert ZeroAmount();
+
+        uint256 spentAssets = Math.mulDiv(shares, price, PRICE_SCALE, Math.Rounding.Ceil);
+        if (spentAssets > assets) revert ZeroAmount();
+
+        _depositAssets[depId][controller] = assets - spentAssets;
+        totalClaimableDepositShares -= shares;
+        _advanceFirstDepositRequest(controller);
+
+        requestId = currentEpoch + 1;
+        _requestRedeem(requestId, controller, shares);
     }
 
-    /// @notice Owner pushes the latest NAV and settles fees.
-    function contributeEpoch(uint256 nav) external onlyOwner nonReentrant {
-        uint64 epochId = currentEpoch + 1;
-        (uint256 sharePrice, int256 delta, FeeBreakdown memory fees, uint256 nextHighWaterMark) =
-            _sharePriceAndDelta(nav);
-
-        if (delta > 0) {
-            ASSET.safeTransferFrom(msg.sender, address(this), SafeCast.toUint256(delta));
-        } else if (delta < 0) {
-            ASSET.safeTransfer(msg.sender, SafeCast.toUint256(-delta));
-        }
-
-        uint256 ownerShares = fees.managementShares + fees.performanceShares;
-        if (ownerShares != 0) {
-            _mint(msg.sender, ownerShares);
-        }
-
-        epochs[epochId] = Epoch({sharePrice: sharePrice, timestamp: SafeCast.toUint32(block.timestamp)});
-        currentEpoch = epochId;
-        highWaterMark = nextHighWaterMark;
-        withdrawReserveAssets += Math.mulDiv(pendingWithdraw, sharePrice, ASSET_SCALE_PRICE_SCALE);
-        pendingWithdraw = 0;
-
-        emit EpochContributed(
-            epochId,
-            nav,
-            sharePrice,
-            nextHighWaterMark,
-            SafeCast.toUint32(block.timestamp),
-            delta,
-            fees.managementAssets,
-            fees.performanceAssets,
-            fees.managementShares,
-            fees.performanceShares
-        );
+    function claimRedeem(uint256 id) external returns (uint256) {
+        return claimRedeem(id, msg.sender, msg.sender);
     }
 
-    function _sharePriceAndDelta(uint256 nav)
+    function claimRedeem(uint256 id, address r, address c) public nonReentrant returns (uint256 a) {
+        (a,) = _claimRedeem(id, _redeemShares[id][c], false, r, c);
+    }
+
+    // --- Epoch Settlement ---
+
+    function settleEpoch(uint256 newSharePrice) external onlyOwner nonReentrant {
+        _checkSharePrice(newSharePrice);
+        uint256 epoch = currentEpoch + 1;
+        uint256 depositAssets = epochDepositAssets[epoch];
+        uint256 redeemShares = epochRedeemShares[epoch];
+        if (depositAssets == 0 && redeemShares == 0) revert EmptyEpoch();
+
+        currentEpoch = epoch;
+        sharePrice = newSharePrice;
+        epochPrice[epoch] = newSharePrice;
+        emit SharePriceUpdated(newSharePrice);
+
+        uint256 depositShares = Math.mulDiv(depositAssets, PRICE_SCALE, newSharePrice);
+        pendingDepositAssets -= depositAssets;
+        epochDepositShares[epoch] = depositShares;
+        totalClaimableDepositShares += depositShares;
+        if (depositShares != 0) _mint(address(this), depositShares);
+
+        uint256 redeemAssets = Math.mulDiv(redeemShares, newSharePrice, PRICE_SCALE);
+        totalPendingRedeemShares -= redeemShares;
+        epochRedeemAssets[epoch] = redeemAssets;
+        if (redeemShares != 0) _burn(address(this), redeemShares);
+
+        _settleAssets(redeemAssets);
+        emit EpochSettled(epoch, newSharePrice, depositAssets, depositShares, redeemShares, redeemAssets);
+    }
+
+    // --- ERC-7540 & ERC-4626 Overrides ---
+
+    function firstDepositRequest(address c) public view returns (uint256) {
+        return _userDepositIndex[c] < _userDepositEpochs[c].length ? _userDepositEpochs[c][_userDepositIndex[c]] : 0;
+    }
+
+    function firstRedeemRequest(address c) public view returns (uint256) {
+        return _userRedeemIndex[c] < _userRedeemEpochs[c].length ? _userRedeemEpochs[c][_userRedeemIndex[c]] : 0;
+    }
+
+    function pendingDepositRequest(uint256 id, address controller) public view override returns (uint256) {
+        return id == 0
+            ? _depositAssets[currentEpoch + 1][controller]
+            : epochPrice[id] == 0 ? _depositAssets[id][controller] : 0;
+    }
+
+    function claimableDepositRequest(uint256 id, address controller) public view override returns (uint256 assets) {
+        if (id == 0) (assets,) = _claimableDeposit(controller);
+        else assets = epochPrice[id] == 0 ? 0 : _depositAssets[id][controller];
+    }
+
+    function claimableDepositShares(uint256 id, address c) public view returns (uint256) {
+        uint256 p = epochPrice[id];
+        return p == 0 ? 0 : Math.mulDiv(_depositAssets[id][c], PRICE_SCALE, p);
+    }
+
+    function pendingRedeemRequest(uint256 id, address controller) public view override returns (uint256) {
+        return
+            id == 0
+                ? _redeemShares[currentEpoch + 1][controller]
+                : epochPrice[id] == 0 ? _redeemShares[id][controller] : 0;
+    }
+
+    function claimableRedeemRequest(uint256 id, address controller) public view override returns (uint256 shares) {
+        if (id == 0) (, shares) = _claimableRedeem(controller);
+        else shares = epochPrice[id] == 0 ? 0 : _redeemShares[id][controller];
+    }
+
+    function totalAssets() public view override returns (uint256) {
+        return convertToAssets(totalSupply());
+    }
+
+    function maxDeposit(address c) public view override returns (uint256 a) {
+        (a,) = _claimableDeposit(c);
+    }
+
+    function maxRequestDeposit(address) public view returns (uint256 maxAssets) {
+        uint256 managedAssets = totalAssets() + pendingDepositAssets + totalClaimableRedeemAssets;
+        return managedAssets < depositLimit ? depositLimit - managedAssets : 0;
+    }
+
+    function maxMint(address r) public view override returns (uint256 s) {
+        (, s) = _claimableDeposit(r);
+    }
+
+    function deposit(uint256 assets, address receiver) public override returns (uint256) {
+        return deposit(assets, receiver, msg.sender);
+    }
+
+    function deposit(uint256 assets, address receiver, address controller)
+        public
+        override
+        nonReentrant
+        returns (uint256 shares)
+    {
+        (, shares) = _claimDeposit(0, assets, false, receiver, controller);
+    }
+
+    function mint(uint256 shares, address receiver) public override returns (uint256) {
+        return mint(shares, receiver, msg.sender);
+    }
+
+    function mint(uint256 shares, address receiver, address controller)
+        public
+        override
+        nonReentrant
+        returns (uint256 assets)
+    {
+        (assets,) = _claimDeposit(0, shares, true, receiver, controller);
+    }
+
+    function withdraw(uint256 assets, address receiver, address controller)
+        public
+        override
+        nonReentrant
+        returns (uint256 shares)
+    {
+        (, shares) = _claimRedeem(0, assets, true, receiver, controller);
+    }
+
+    function redeem(uint256 shares, address receiver, address controller)
+        public
+        override
+        nonReentrant
+        returns (uint256 assets)
+    {
+        (assets,) = _claimRedeem(0, shares, false, receiver, controller);
+    }
+
+    function maxWithdraw(address c) public view override returns (uint256 a) {
+        (a,) = _claimableRedeem(c);
+    }
+
+    function maxRedeem(address c) public view override returns (uint256 s) {
+        (, s) = _claimableRedeem(c);
+    }
+
+    function previewDeposit(uint256) public pure override returns (uint256) {
+        revert AsyncDeposit();
+    }
+
+    function previewMint(uint256) public pure override returns (uint256) {
+        revert AsyncDeposit();
+    }
+
+    function previewWithdraw(uint256) public pure override returns (uint256) {
+        revert AsyncRedeem();
+    }
+
+    function previewRedeem(uint256) public pure override returns (uint256) {
+        revert AsyncRedeem();
+    }
+
+    function _convertToShares(uint256 assets, Math.Rounding rounding) internal view override returns (uint256) {
+        return Math.mulDiv(assets, PRICE_SCALE, sharePrice, rounding);
+    }
+
+    function _convertToAssets(uint256 shares, Math.Rounding rounding) internal view override returns (uint256) {
+        return Math.mulDiv(shares, sharePrice, PRICE_SCALE, rounding);
+    }
+
+    // --- Internal Helpers ---
+
+    function _claimableDeposit(address controller) private view returns (uint256 assets, uint256 shares) {
+        uint256 idx = _userDepositIndex[controller];
+        uint256[] storage epochs = _userDepositEpochs[controller];
+        while (idx < epochs.length) {
+            uint256 epoch = epochs[idx];
+            if (epoch > currentEpoch) break;
+            uint256 price = epochPrice[epoch];
+            if (price != 0) {
+                uint256 claimableAssets = _depositAssets[epoch][controller];
+                assets += claimableAssets;
+                shares += Math.mulDiv(claimableAssets, PRICE_SCALE, price);
+            }
+            idx++;
+        }
+    }
+
+    function _claimableRedeem(address controller) private view returns (uint256 assets, uint256 shares) {
+        uint256 idx = _userRedeemIndex[controller];
+        uint256[] storage epochs = _userRedeemEpochs[controller];
+        while (idx < epochs.length) {
+            uint256 epoch = epochs[idx];
+            if (epoch > currentEpoch) break;
+            uint256 price = epochPrice[epoch];
+            if (price != 0) {
+                uint256 claimableShares = _redeemShares[epoch][controller];
+                shares += claimableShares;
+                assets += Math.mulDiv(claimableShares, price, PRICE_SCALE);
+            }
+            idx++;
+        }
+    }
+
+    function share() external view returns (address) {
+        return address(this);
+    }
+
+    function supportsInterface(bytes4 id) external pure returns (bool) {
+        return id == type(IERC7540Deposit).interfaceId || id == type(IERC7540Redeem).interfaceId
+            || id == type(IERC7540Operator).interfaceId || id == type(IERC7575).interfaceId
+            || id == type(IERC165).interfaceId;
+    }
+
+    function _requestRedeem(uint256 requestId, address controller, uint256 shares) private {
+        if (_redeemShares[requestId][controller] == 0) _pushRedeemRequest(controller, requestId);
+        _redeemShares[requestId][controller] += shares;
+        epochRedeemShares[requestId] += shares;
+        totalPendingRedeemShares += shares;
+        emit RedeemRequest(controller, controller, requestId, msg.sender, shares);
+    }
+
+    function _claimDeposit(uint256 requestId, uint256 amount, bool exactShares, address receiver, address controller)
         private
-        view
-        returns (uint256 sharePrice, int256 delta, FeeBreakdown memory fees, uint256 nextHighWaterMark)
+        returns (uint256 assets, uint256 shares)
     {
-        uint256 supplyBefore = totalSupply();
-        uint256 previousHighWaterMark = highWaterMark;
-        uint256 supplyAfter = supplyBefore;
-        uint256 sharePriceAfter =
-            supplyBefore == 0 ? PRICE_SCALE : Math.mulDiv(nav, ASSET_SCALE_PRICE_SCALE, supplyBefore);
-        if (sharePriceAfter == 0 && supplyBefore != 0) revert InvalidSharePrice();
+        _checkOperator(controller);
+        if (amount == 0) revert ZeroAmount();
+        if (receiver == address(0)) revert ZeroAddress();
 
-        if (supplyBefore != 0) {
-            Epoch memory prevEpoch = epochs[currentEpoch];
-            if (prevEpoch.timestamp != 0) {
-                uint256 dt = block.timestamp - uint256(prevEpoch.timestamp);
-                if (dt != 0) {
-                    if (dt > MAX_MANAGEMENT_INTERVAL) dt = MAX_MANAGEMENT_INTERVAL;
-                    uint256 managementAccrual = Math.mulDiv(managementFeeWad, dt, YEAR);
-                    uint256 scaleAfter = PRICE_SCALE - managementAccrual;
-                    sharePriceAfter = Math.mulDiv(sharePriceAfter, scaleAfter, PRICE_SCALE);
-                    uint256 minted = Math.mulDiv(supplyAfter, managementAccrual, scaleAfter);
-                    fees.managementShares = minted;
-                    supplyAfter += minted;
-                    fees.managementAssets = Math.mulDiv(minted, sharePriceAfter, ASSET_SCALE_PRICE_SCALE);
+        uint256 remaining = amount;
+        uint256 idx = _userDepositIndex[controller];
+        uint256[] storage epochs = _userDepositEpochs[controller];
+        while (remaining != 0) {
+            uint256 epoch = requestId == 0 ? (idx >= epochs.length ? 0 : epochs[idx]) : requestId;
+            if (epoch == 0 || (requestId == 0 && epoch > currentEpoch)) break;
+
+            uint256 price = epochPrice[epoch];
+            uint256 claimableAssets = _depositAssets[epoch][controller];
+            if (claimableAssets != 0 && price != 0) {
+                uint256 claimLimit = exactShares ? Math.mulDiv(claimableAssets, PRICE_SCALE, price) : claimableAssets;
+                if (claimLimit != 0) {
+                    uint256 claimed = remaining < claimLimit ? remaining : claimLimit;
+                    uint256 claimedAssets =
+                        exactShares ? Math.mulDiv(claimed, price, PRICE_SCALE, Math.Rounding.Ceil) : claimed;
+                    uint256 claimedShares = exactShares ? claimed : Math.mulDiv(claimed, PRICE_SCALE, price);
+
+                    _depositAssets[epoch][controller] -= claimedAssets;
+                    assets += claimedAssets;
+                    shares += claimedShares;
+                    remaining -= claimed;
                 }
             }
-
-            if (sharePriceAfter > previousHighWaterMark) {
-                uint256 profitAbove = sharePriceAfter - previousHighWaterMark;
-                uint256 feePerShare = Math.mulDiv(profitAbove, performanceFeeWad, PRICE_SCALE);
-                if (feePerShare != 0) {
-                    sharePriceAfter -= feePerShare;
-                    uint256 minted = Math.mulDiv(supplyAfter, feePerShare, sharePriceAfter);
-                    fees.performanceShares = minted;
-                    supplyAfter += minted;
-                    fees.performanceAssets = Math.mulDiv(minted, sharePriceAfter, ASSET_SCALE_PRICE_SCALE);
-                }
-            }
-
-            sharePrice = supplyAfter == 0 ? PRICE_SCALE : Math.mulDiv(nav, ASSET_SCALE_PRICE_SCALE, supplyAfter);
-            nextHighWaterMark = sharePrice > previousHighWaterMark ? sharePrice : previousHighWaterMark;
-        } else {
-            sharePrice = PRICE_SCALE;
-            nextHighWaterMark = PRICE_SCALE;
-        }
-
-        uint256 sharesValue =
-            pendingWithdraw == 0 ? 0 : Math.mulDiv(pendingWithdraw, sharePrice, ASSET_SCALE_PRICE_SCALE);
-        uint256 withdrawValue = sharesValue + withdrawReserveAssets;
-
-        uint256 balance = ASSET.balanceOf(address(this));
-        if (withdrawValue >= balance) {
-            delta = SafeCast.toInt256(withdrawValue - balance);
-        } else {
-            delta = -SafeCast.toInt256(balance - withdrawValue);
-        }
-    }
-
-    function _executeClaim(address account) private returns (uint256 shares, uint256 assets) {
-        uint256 balance = QUEUE.balanceOf(account);
-        if (balance == 0) return (0, 0);
-
-        for (uint256 i = balance; i != 0; i--) {
-            uint256 tokenId = QUEUE.tokenOfOwnerByIndex(account, i - 1);
-            QueuePosition memory pos = positions[tokenId];
-            if (epochs[pos.epoch].sharePrice == 0) continue;
-            if (pos.action == Action.Deposit) {
-                shares += _settleDeposit(account, tokenId);
+            if (_depositAssets[epoch][controller] == 0) {
+                if (requestId != 0) break;
+                idx++;
             } else {
-                assets += _settleWithdraw(account, tokenId);
+                break;
             }
         }
+
+        if (remaining != 0 || assets == 0 || shares == 0) revert ZeroAmount();
+        totalClaimableDepositShares -= shares;
+        _userDepositIndex[controller] = idx;
+        _advanceFirstDepositRequest(controller);
+        _transfer(address(this), receiver, shares);
+        emit Deposit(controller, receiver, assets, shares);
     }
 
-    function _settleDeposit(address account, uint256 tokenId) private returns (uint256 shares) {
-        QueuePosition memory pos = positions[tokenId];
-        Epoch memory epoch = epochs[pos.epoch];
+    function _claimRedeem(uint256 requestId, uint256 amount, bool exactAssets, address receiver, address controller)
+        private
+        returns (uint256 assets, uint256 shares)
+    {
+        _checkOperator(controller);
+        if (amount == 0) revert ZeroAmount();
+        if (receiver == address(0)) revert ZeroAddress();
 
-        shares = Math.mulDiv(pos.amount, ASSET_SCALE_PRICE_SCALE, epoch.sharePrice);
+        uint256 remaining = amount;
+        uint256 accountedAssets;
+        uint256 idx = _userRedeemIndex[controller];
+        uint256[] storage epochs = _userRedeemEpochs[controller];
+        while (remaining != 0) {
+            uint256 epoch = requestId == 0 ? (idx >= epochs.length ? 0 : epochs[idx]) : requestId;
+            if (epoch == 0 || (requestId == 0 && epoch > currentEpoch)) break;
 
-        pendingDeposits -= pos.amount;
-        delete positions[tokenId];
-        QUEUE.burn(tokenId);
+            uint256 price = epochPrice[epoch];
+            uint256 claimable = _redeemShares[epoch][controller];
+            if (claimable != 0 && price != 0) {
+                uint256 claimLimit = exactAssets ? Math.mulDiv(claimable, price, PRICE_SCALE) : claimable;
+                if (claimLimit != 0) {
+                    uint256 claimed = remaining < claimLimit ? remaining : claimLimit;
+                    uint256 claimedShares =
+                        exactAssets ? Math.mulDiv(claimed, PRICE_SCALE, price, Math.Rounding.Ceil) : claimed;
+                    uint256 claimedAssets = exactAssets ? claimed : Math.mulDiv(claimed, price, PRICE_SCALE);
 
-        _mint(account, shares);
-        emit DepositClaimed(account, tokenId, pos.amount, shares, pos.epoch);
+                    _redeemShares[epoch][controller] -= claimedShares;
+                    shares += claimedShares;
+                    assets += claimedAssets;
+                    accountedAssets += exactAssets ? Math.mulDiv(claimedShares, price, PRICE_SCALE) : claimedAssets;
+                    remaining -= claimed;
+                }
+            }
+            if (_redeemShares[epoch][controller] == 0) {
+                if (requestId != 0) break;
+                idx++;
+            } else {
+                break;
+            }
+        }
+
+        if (remaining != 0 || assets == 0 || shares == 0) revert ZeroAmount();
+        totalClaimableRedeemAssets -= accountedAssets;
+        _userRedeemIndex[controller] = idx;
+        _advanceFirstRedeemRequest(controller);
+        IERC20(asset()).safeTransfer(receiver, assets);
+        emit Withdraw(msg.sender, receiver, controller, assets, shares);
     }
 
-    function _settleWithdraw(address account, uint256 tokenId) private returns (uint256 assets) {
-        QueuePosition memory pos = positions[tokenId];
-        Epoch memory epoch = epochs[pos.epoch];
+    function _pushDepositRequest(address controller, uint256 requestId) private {
+        uint256[] storage epochs = _userDepositEpochs[controller];
+        if (epochs.length == 0 || epochs[epochs.length - 1] != requestId) epochs.push(requestId);
+    }
 
-        assets = Math.mulDiv(pos.amount, epoch.sharePrice, ASSET_SCALE_PRICE_SCALE);
+    function _pushRedeemRequest(address controller, uint256 requestId) private {
+        uint256[] storage epochs = _userRedeemEpochs[controller];
+        if (epochs.length == 0 || epochs[epochs.length - 1] != requestId) epochs.push(requestId);
+    }
 
-        withdrawReserveAssets -= assets;
-        _burn(address(this), pos.amount);
-        delete positions[tokenId];
-        QUEUE.burn(tokenId);
+    function _advanceFirstDepositRequest(address controller) private {
+        uint256 idx = _userDepositIndex[controller];
+        uint256[] storage epochs = _userDepositEpochs[controller];
+        while (idx < epochs.length && _depositAssets[epochs[idx]][controller] == 0) idx++;
+        _userDepositIndex[controller] = idx;
+    }
 
-        ASSET.safeTransfer(account, assets);
-        emit WithdrawClaimed(account, tokenId, pos.amount, assets, pos.epoch);
+    function _advanceFirstRedeemRequest(address controller) private {
+        uint256 idx = _userRedeemIndex[controller];
+        uint256[] storage epochs = _userRedeemEpochs[controller];
+        while (idx < epochs.length && _redeemShares[epochs[idx]][controller] == 0) idx++;
+        _userRedeemIndex[controller] = idx;
+    }
+
+    function _checkSharePrice(uint256 newSharePrice) private view {
+        if (newSharePrice < MIN_SHARE_PRICE) revert InvalidSharePrice();
+        if (
+            newSharePrice < Math.mulDiv(sharePrice, BPS - MAX_PRICE_CHANGE_BPS, BPS)
+                || newSharePrice > Math.mulDiv(sharePrice, BPS + MAX_PRICE_CHANGE_BPS, BPS)
+        ) revert PriceDeviationTooLarge();
+    }
+
+    function _settleAssets(uint256 redeemAssets) private {
+        IERC20 token = IERC20(asset());
+        uint256 balance = token.balanceOf(address(this));
+        uint256 available = balance > totalClaimableRedeemAssets ? balance - totalClaimableRedeemAssets : 0;
+
+        if (available < redeemAssets) {
+            pendingLiquidityAssets = 0;
+            token.safeTransferFrom(liquidityVault, address(this), redeemAssets - available);
+        } else {
+            pendingLiquidityAssets = available - redeemAssets;
+        }
+        totalClaimableRedeemAssets += redeemAssets;
+    }
+
+    function _checkOperator(address controller) private view {
+        if (msg.sender != controller && !isOperator[controller][msg.sender]) revert NotOperator();
     }
 }

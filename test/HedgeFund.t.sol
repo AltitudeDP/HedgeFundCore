@@ -1,478 +1,616 @@
 // SPDX-License-Identifier: BUSL-1.1
-pragma solidity 0.8.30;
+pragma solidity 0.8.26;
 
-import {Test, Vm} from "forge-std/Test.sol";
-import {StdStorage, stdStorage} from "forge-std/StdStorage.sol";
-import {HedgeFund, Queue} from "../src/HedgeFund.sol";
-import {IERC20} from "openzeppelin-contracts/contracts/token/ERC20/IERC20.sol";
-import {Math} from "openzeppelin-contracts/contracts/utils/math/Math.sol";
-import {SafeCast} from "openzeppelin-contracts/contracts/utils/math/SafeCast.sol";
+import {Test} from "forge-std/Test.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {IERC7540Deposit, IERC7540Operator, IERC7540Redeem} from "forge-std/interfaces/IERC7540.sol";
+import {IERC7575} from "forge-std/interfaces/IERC7575.sol";
+import {IERC165} from "forge-std/interfaces/IERC165.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {HedgeFund} from "../src/HedgeFund.sol";
+
+contract MockAsset is ERC20 {
+    uint8 private immutable _DECIMALS;
+
+    constructor(uint8 decimals_) ERC20("Mock USDT", "USDT") {
+        _DECIMALS = decimals_;
+    }
+
+    function decimals() public view override returns (uint8) {
+        return _DECIMALS;
+    }
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+}
+
+contract ReentrantAsset is ERC20 {
+    HedgeFund internal fund;
+    address internal attacker;
+    bool internal entered;
+
+    constructor() ERC20("Reentrant USDT", "rUSDT") {}
+
+    function mint(address to, uint256 amount) external {
+        _mint(to, amount);
+    }
+
+    function setAttack(HedgeFund fund_, address attacker_) external {
+        fund = fund_;
+        attacker = attacker_;
+    }
+
+    function transferFrom(address from, address to, uint256 amount) public override returns (bool) {
+        if (!entered && msg.sender == address(fund)) {
+            entered = true;
+            fund.requestDeposit(1, attacker, attacker);
+        }
+
+        return super.transferFrom(from, to, amount);
+    }
+}
 
 contract HedgeFundTest is Test {
-    using stdStorage for StdStorage;
+    uint256 private constant USDT = 1e6;
 
-    uint256 private constant USDT_DECIMALS = 1e6;
-    uint256 private constant PRICE_SCALE = 1e18;
-    uint256 private constant ASSET_SCALE = 1e12;
-    uint64 private constant MANAGEMENT_FEE_WAD = 2e16;
-    uint64 private constant PERFORMANCE_FEE_WAD = 2e17;
-    uint256 private constant YEAR = 365 days;
-
-    IERC20 internal usdt = IERC20(0xdAC17F958D2ee523a2206206994597C13D831ec7);
+    MockAsset internal usdt;
     HedgeFund internal fund;
-    Queue internal queue;
 
     address internal owner = makeAddr("owner");
     address internal user = makeAddr("user");
+    address internal user2 = makeAddr("user2");
+    address internal operator = makeAddr("operator");
+    address internal receiver = makeAddr("receiver");
+    address internal liquidityVault = makeAddr("liquidityVault");
 
     function setUp() public {
-        vm.createSelectFork(vm.envString("ETH_RPC_URL"), 23_577_777);
+        usdt = new MockAsset(6);
+        fund = new HedgeFund(owner, address(usdt), "Altitude Hedge Fund Share", "AHFS");
 
-        fund = new HedgeFund(
-            owner, address(usdt), "Altitude Hedge Fund Share", "AHFS", "Altitude Hedge Fund Queue", "AHFQ"
-        );
-        queue = fund.QUEUE();
-
-        _setBalance(user, 1000 * USDT_DECIMALS);
-        _setBalance(owner, 1000 * USDT_DECIMALS);
-
-        _setAllowance(user, address(fund), type(uint256).max);
-        _setAllowance(owner, address(fund), type(uint256).max);
-    }
-
-    function testDepositAndClaim() public {
-        uint256 amount = 100 * USDT_DECIMALS;
+        usdt.mint(user, 1_000 * USDT);
+        usdt.mint(user2, 1_000 * USDT);
+        usdt.mint(owner, 1_000 * USDT);
 
         vm.prank(user);
-        fund.deposit(amount);
+        usdt.approve(address(fund), type(uint256).max);
 
-        assertEq(usdt.balanceOf(address(fund)), amount);
+        vm.prank(user2);
+        usdt.approve(address(fund), type(uint256).max);
+
+        vm.prank(owner);
+        usdt.approve(address(fund), type(uint256).max);
+    }
+
+    function testRequestDepositTransfersAssetsButDoesNotMintShares() public {
+        vm.prank(user);
+        uint256 requestId = fund.requestDeposit(100 * USDT);
+
+        assertEq(requestId, 1);
+        assertEq(usdt.balanceOf(address(fund)), 100 * USDT);
+        assertEq(usdt.balanceOf(owner), 1_000 * USDT);
         assertEq(fund.balanceOf(user), 0);
-        assertEq(fund.pendingDeposits(), amount);
-        assertEq(queue.balanceOf(user), 1);
-
-        uint256 ownerStart = usdt.balanceOf(owner);
-
-        vm.prank(owner);
-        fund.contributeEpoch(0);
-        assertEq(usdt.balanceOf(owner), ownerStart + amount);
-
-        vm.prank(user);
-        fund.claim();
-
-        uint256 expectedShares = amount * ASSET_SCALE;
-        assertEq(fund.balanceOf(user), expectedShares);
-        assertEq(fund.pendingDeposits(), 0);
-        assertEq(queue.balanceOf(user), 0);
+        assertEq(fund.totalSupply(), 0);
+        assertEq(fund.pendingDepositRequest(requestId, user), 100 * USDT);
+        assertEq(fund.pendingDepositAssets(), 100 * USDT);
     }
 
-    function testDepositHardcapBlocksExcess() public {
-        uint256 hardcap = 150 * USDT_DECIMALS;
-
-        vm.prank(owner);
-        fund.setDepositHardcap(hardcap);
-
-        uint256 firstDeposit = 100 * USDT_DECIMALS;
+    function testSettleDepositEpochMintsClaimableSharesAndSendsSurplusToSafe() public {
         vm.prank(user);
-        fund.deposit(firstDeposit);
+        uint256 requestId = fund.requestDeposit(125 * USDT);
 
-        address user2 = _makeUser("user2", 1000 * USDT_DECIMALS);
+        _settle(125e16);
 
-        uint256 secondDeposit = 60 * USDT_DECIMALS;
-        vm.prank(user2);
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                HedgeFund.DepositHardcapExceeded.selector,
-                hardcap,
-                firstDeposit + secondDeposit
-            )
-        );
-        fund.deposit(secondDeposit);
-    }
-
-    function testDepositHardcapAllowsExact() public {
-        uint256 hardcap = 150 * USDT_DECIMALS;
-
-        vm.prank(owner);
-        fund.setDepositHardcap(hardcap);
+        assertEq(fund.currentEpoch(), requestId);
+        assertEq(fund.sharePrice(), 125e16);
+        assertEq(fund.pendingDepositRequest(requestId, user), 0);
+        assertEq(fund.claimableDepositRequest(requestId, user), 125 * USDT);
+        assertEq(fund.claimableDepositShares(requestId, user), 100 * USDT);
+        assertEq(fund.balanceOf(address(fund)), 100 * USDT);
+        assertEq(fund.totalClaimableDepositShares(), 100 * USDT);
+        assertEq(usdt.balanceOf(address(fund)), 0);
+        assertEq(usdt.balanceOf(owner), 1_125 * USDT);
 
         vm.prank(user);
-        fund.deposit(100 * USDT_DECIMALS);
+        uint256 shares = fund.claimDeposit(requestId);
 
-        address user2 = _makeUser("user2", 1000 * USDT_DECIMALS);
-
-        uint256 secondDeposit = 50 * USDT_DECIMALS;
-        vm.prank(user2);
-        fund.deposit(secondDeposit);
-
-        assertEq(fund.pendingDeposits(), hardcap);
-    }
-
-    function testWithdrawFlow() public {
-        uint256 amount = 200 * USDT_DECIMALS;
-        uint256 startingBalance = usdt.balanceOf(user);
-
-        vm.prank(user);
-        fund.deposit(amount);
-
-        vm.prank(owner);
-        fund.contributeEpoch(0);
-
-        vm.prank(user);
-        fund.claim();
-
-        uint256 shares = fund.balanceOf(user);
-        uint256 withdrawShares = shares / 2;
-
-        vm.prank(user);
-        fund.withdraw(withdrawShares);
-
-        assertEq(fund.balanceOf(user), shares - withdrawShares);
-        assertEq(fund.balanceOf(address(fund)), withdrawShares);
-        assertEq(queue.balanceOf(user), 1);
-
-        vm.prank(user);
-        fund.claim();
-        assertEq(usdt.balanceOf(user), startingBalance - amount);
-
-        uint256 ownerStart = usdt.balanceOf(owner);
-        (, int256 deltaPreview,,) = fund.preview(250 * USDT_DECIMALS);
-
-        vm.prank(owner);
-        fund.contributeEpoch(250 * USDT_DECIMALS);
-
-        uint256 ownerAfter = usdt.balanceOf(owner);
-
-        if (deltaPreview > 0) {
-            uint256 expectedDelta = SafeCast.toUint256(deltaPreview);
-            assertEq(ownerStart - ownerAfter, expectedDelta);
-        } else if (deltaPreview < 0) {
-            uint256 expectedDelta = SafeCast.toUint256(-deltaPreview);
-            assertEq(ownerAfter - ownerStart, expectedDelta);
-        } else {
-            assertEq(ownerAfter, ownerStart);
-        }
-
-        vm.prank(user);
-        fund.claim();
-
-        (uint256 sharePrice,) = fund.epochs(fund.currentEpoch());
-        uint256 value18 = (withdrawShares * sharePrice) / 1e18;
-        uint256 expectedPayout = value18 / ASSET_SCALE;
-
-        assertEq(usdt.balanceOf(user), startingBalance - amount + expectedPayout);
+        assertEq(shares, 100 * USDT);
+        assertEq(fund.balanceOf(user), 100 * USDT);
         assertEq(fund.balanceOf(address(fund)), 0);
-        assertEq(queue.balanceOf(user), 0);
-        assertEq(fund.pendingWithdraw(), 0);
+        assertEq(fund.totalClaimableDepositShares(), 0);
     }
 
-    function testClaimDepositsThenWithdraws() public {
-        uint256 baseDeposit = 100 * USDT_DECIMALS;
+    function testRedeemFromClaimedSharesPullsDeficitFromSafe() public {
+        uint256 depositRequestId = _depositSettleAndClaim(user, 100 * USDT, 1e18);
 
         vm.prank(user);
-        fund.deposit(baseDeposit);
+        uint256 redeemRequestId = fund.requestRedeem(40 * USDT);
+
+        assertEq(redeemRequestId, depositRequestId + 1);
+        assertEq(fund.balanceOf(user), 60 * USDT);
+        assertEq(fund.balanceOf(address(fund)), 40 * USDT);
+        assertEq(fund.pendingRedeemRequest(redeemRequestId, user), 40 * USDT);
+
+        _settle(125e16);
+
+        assertEq(fund.epochRedeemAssets(redeemRequestId), 50 * USDT);
+        assertEq(fund.totalClaimableRedeemAssets(), 50 * USDT);
+        assertEq(usdt.balanceOf(address(fund)), 50 * USDT);
+        assertEq(usdt.balanceOf(owner), 1_050 * USDT);
+
+        vm.prank(user);
+        uint256 assets = fund.claimRedeem(redeemRequestId);
+
+        assertEq(assets, 50 * USDT);
+        assertEq(usdt.balanceOf(user), 950 * USDT);
+        assertEq(fund.totalClaimableRedeemAssets(), 0);
+    }
+
+    function testEpochNetsDepositsAgainstRedeemsAndSendsExcessToSafe() public {
+        _depositSettleAndClaim(user, 100 * USDT, 1e18);
+
+        vm.prank(user);
+        uint256 redeemRequestId = fund.requestRedeem(80 * USDT);
+
+        vm.prank(user2);
+        uint256 depositRequestId = fund.requestDeposit(100 * USDT);
+
+        assertEq(depositRequestId, redeemRequestId);
+
+        _settle(1e18);
+
+        assertEq(fund.totalClaimableRedeemAssets(), 80 * USDT);
+        assertEq(fund.claimableDepositShares(depositRequestId, user2), 100 * USDT);
+        assertEq(usdt.balanceOf(address(fund)), 80 * USDT);
+        assertEq(usdt.balanceOf(owner), 1_120 * USDT);
+
+        vm.prank(user);
+        fund.claimRedeem(redeemRequestId);
+
+        vm.prank(user2);
+        fund.claimDeposit(depositRequestId);
+
+        assertEq(usdt.balanceOf(address(fund)), 0);
+        assertEq(fund.balanceOf(user2), 100 * USDT);
+    }
+
+    function testRedeemUnclaimedDepositSharesWithoutClaiming() public {
+        vm.prank(user);
+        uint256 depositRequestId = fund.requestDeposit(100 * USDT);
+
+        _settle(1e18);
+
+        vm.prank(user);
+        uint256 redeemRequestId = fund.requestRedeemClaimableDeposit(depositRequestId, 40 * USDT);
+
+        assertEq(fund.claimableDepositShares(depositRequestId, user), 60 * USDT);
+        assertEq(fund.totalClaimableDepositShares(), 60 * USDT);
+        assertEq(fund.pendingRedeemRequest(redeemRequestId, user), 40 * USDT);
+
+        _settle(125e16);
+
+        assertEq(fund.totalClaimableRedeemAssets(), 50 * USDT);
+
+        vm.prank(user);
+        uint256 assets = fund.claimRedeem(redeemRequestId);
+
+        assertEq(assets, 50 * USDT);
+
+        vm.prank(user);
+        uint256 remainingShares = fund.claimDeposit(depositRequestId);
+
+        assertEq(remainingShares, 60 * USDT);
+        assertEq(fund.balanceOf(user), 60 * USDT);
+    }
+
+    function testERC7540InterfacesAreSupported() public view {
+        assertTrue(fund.supportsInterface(type(IERC7540Deposit).interfaceId));
+        assertTrue(fund.supportsInterface(type(IERC7540Redeem).interfaceId));
+        assertTrue(fund.supportsInterface(type(IERC7540Operator).interfaceId));
+        assertTrue(fund.supportsInterface(type(IERC7575).interfaceId));
+        assertTrue(fund.supportsInterface(type(IERC165).interfaceId));
+        assertEq(fund.share(), address(fund));
+    }
+
+    function testERC7540ClaimFunctionsNeedClaimableBalance() public {
+        vm.expectRevert(HedgeFund.ZeroAmount.selector);
+        fund.deposit(1, user);
+
+        vm.expectRevert(HedgeFund.ZeroAmount.selector);
+        fund.mint(1, user);
+
+        vm.expectRevert(HedgeFund.AsyncDeposit.selector);
+        fund.previewDeposit(1);
+
+        vm.expectRevert(HedgeFund.AsyncDeposit.selector);
+        fund.previewMint(1);
+
+        vm.expectRevert(HedgeFund.ZeroAmount.selector);
+        fund.withdraw(1, user, address(this));
+
+        vm.expectRevert(HedgeFund.ZeroAmount.selector);
+        fund.redeem(1, user, address(this));
+
+        vm.expectRevert(HedgeFund.AsyncRedeem.selector);
+        fund.previewWithdraw(1);
+
+        vm.expectRevert(HedgeFund.AsyncRedeem.selector);
+        fund.previewRedeem(1);
+    }
+
+    function testERC7540DepositAndRedeemClaims() public {
+        vm.prank(user);
+        fund.requestDeposit(100 * USDT);
+
+        _settle(1e18);
+
+        vm.prank(user);
+        uint256 shares = fund.deposit(100 * USDT, user);
+
+        assertEq(shares, 100 * USDT);
+        assertEq(fund.balanceOf(user), 100 * USDT);
+
+        vm.prank(user);
+        fund.requestRedeem(40 * USDT);
+
+        _settle(125e16);
+
+        vm.prank(user);
+        uint256 assets = fund.redeem(40 * USDT, user, user);
+
+        assertEq(assets, 50 * USDT);
+        assertEq(usdt.balanceOf(user), 950 * USDT);
+    }
+
+    function testERC7540PartialMintAndWithdrawClaims() public {
+        vm.prank(user);
+        fund.requestDeposit(100 * USDT);
+
+        _settle(125e16);
+
+        assertEq(fund.maxMint(user), 80 * USDT);
+
+        vm.prank(user);
+        uint256 spentAssets = fund.mint(40 * USDT, user);
+
+        assertEq(spentAssets, 50 * USDT);
+        assertEq(fund.balanceOf(user), 40 * USDT);
+        assertEq(fund.claimableDepositRequest(1, user), 50 * USDT);
+
+        vm.prank(user);
+        fund.deposit(50 * USDT, user);
+
+        assertEq(fund.balanceOf(user), 80 * USDT);
+
+        vm.prank(user);
+        fund.requestRedeem(80 * USDT);
+
+        _settle(125e16);
+
+        assertEq(fund.maxWithdraw(user), 100 * USDT);
+
+        vm.prank(user);
+        uint256 burnedShares = fund.withdraw(50 * USDT, user, user);
+
+        assertEq(burnedShares, 40 * USDT);
+        assertEq(fund.maxRedeem(user), 40 * USDT);
+
+        vm.prank(user);
+        uint256 receivedAssets = fund.redeem(40 * USDT, user, user);
+
+        assertEq(receivedAssets, 50 * USDT);
+        assertEq(usdt.balanceOf(user), 1_000 * USDT);
+    }
+
+    function testWithdrawRoundingDoesNotOverReserveRedeemAssets() public {
+        vm.prank(user);
+        fund.requestDeposit(4);
+
+        _settle(1e18);
+
+        vm.prank(user);
+        fund.deposit(4, user);
+
+        vm.prank(user);
+        fund.requestRedeem(3);
+
+        _settle(15e17);
+
+        assertEq(fund.totalClaimableRedeemAssets(), 4);
+
+        vm.prank(user);
+        uint256 burnedShares = fund.withdraw(2, user, user);
+
+        assertEq(burnedShares, 2);
+        assertEq(fund.totalClaimableRedeemAssets(), 1);
+        assertEq(fund.maxWithdraw(user), 1);
+
+        vm.prank(user);
+        uint256 receivedAssets = fund.redeem(1, user, user);
+
+        assertEq(receivedAssets, 1);
+        assertEq(fund.totalClaimableRedeemAssets(), 0);
+        assertEq(usdt.balanceOf(address(fund)), 1);
+    }
+
+    function testRequestDepositReentrancyIsBlocked() public {
+        ReentrantAsset reentrantAsset = new ReentrantAsset();
+        HedgeFund reentrantFund = new HedgeFund(owner, address(reentrantAsset), "Reentrant Share", "rSHARE");
+        address attacker = makeAddr("attacker");
+
+        reentrantAsset.mint(attacker, 100);
+        reentrantAsset.setAttack(reentrantFund, attacker);
+
+        vm.startPrank(attacker);
+        reentrantAsset.approve(address(reentrantFund), type(uint256).max);
+        reentrantFund.setOperator(address(reentrantAsset), true);
+        vm.expectRevert(ReentrancyGuard.ReentrancyGuardReentrantCall.selector);
+        reentrantFund.requestDeposit(10);
+        vm.stopPrank();
+    }
+
+    function testRequestsUseNextOwnerSettledEpoch() public {
+        vm.prank(user);
+        uint256 userRequestId = fund.requestDeposit(1);
+
+        vm.prank(user2);
+        uint256 user2RequestId = fund.requestDeposit(2);
+
+        assertEq(userRequestId, 1);
+        assertEq(user2RequestId, 1);
+
+        _settle(1e18);
+
+        vm.prank(user);
+        uint256 requestId = fund.requestDeposit(1);
+
+        assertEq(requestId, 2);
+    }
+
+    function testCannotSettleEmptyEpochOrExtremePrice() public {
+        vm.prank(owner);
+        vm.expectRevert(HedgeFund.EmptyEpoch.selector);
+        fund.settleEpoch(1e18);
+
+        vm.prank(user);
+        fund.requestDeposit(100 * USDT);
 
         vm.prank(owner);
-        fund.contributeEpoch(0);
-
-        vm.prank(user);
-        fund.claim();
-
-        uint256 shares = fund.balanceOf(user);
-        uint256 withdrawShares = shares / 2;
-
-        vm.prank(user);
-        fund.withdraw(withdrawShares);
-
-        uint256 secondDeposit = 50 * USDT_DECIMALS;
-
-        vm.prank(user);
-        fund.deposit(secondDeposit);
+        vm.expectRevert(HedgeFund.PriceDeviationTooLarge.selector);
+        fund.settleEpoch(2e18);
 
         vm.prank(owner);
-        fund.contributeEpoch(150 * USDT_DECIMALS);
+        vm.expectRevert(HedgeFund.InvalidSharePrice.selector);
+        fund.settleEpoch(1);
 
-        vm.recordLogs();
+        _settle(15e17);
+
+        assertEq(fund.sharePrice(), 15e17);
+    }
+
+    function testCancelPendingDepositRequest() public {
         vm.prank(user);
-        fund.claim();
+        uint256 requestId = fund.requestDeposit(100 * USDT);
 
-        Vm.Log[] memory entries = vm.getRecordedLogs();
-        bytes32 depositSig = keccak256("DepositClaimed(address,uint256,uint256,uint256,uint64)");
-        bytes32 withdrawSig = keccak256("WithdrawClaimed(address,uint256,uint256,uint256,uint64)");
+        assertEq(fund.firstDepositRequest(user), requestId);
+        assertEq(usdt.balanceOf(user), 900 * USDT);
 
-        bytes32[] memory order = new bytes32[](2);
-        uint256 found;
-        for (uint256 i; i < entries.length; i++) {
-            if (entries[i].topics[0] == depositSig || entries[i].topics[0] == withdrawSig) {
-                order[found] = entries[i].topics[0];
-                found++;
-                if (found == 2) break;
-            }
+        vm.prank(user);
+        uint256 assets = fund.cancelDepositRequest(requestId);
+
+        assertEq(assets, 100 * USDT);
+        assertEq(usdt.balanceOf(user), 1_000 * USDT);
+        assertEq(fund.pendingDepositAssets(), 0);
+        assertEq(fund.epochDepositAssets(requestId), 0);
+        assertEq(fund.firstDepositRequest(user), 0);
+
+        vm.prank(owner);
+        vm.expectRevert(HedgeFund.EmptyEpoch.selector);
+        fund.settleEpoch(1e18);
+    }
+
+    function testCancelPendingRedeemRequest() public {
+        _depositSettleAndClaim(user, 100 * USDT, 1e18);
+
+        vm.prank(user);
+        uint256 requestId = fund.requestRedeem(40 * USDT);
+
+        assertEq(fund.firstRedeemRequest(user), requestId);
+        assertEq(fund.balanceOf(user), 60 * USDT);
+
+        vm.prank(user);
+        uint256 shares = fund.cancelRedeemRequest(requestId);
+
+        assertEq(shares, 40 * USDT);
+        assertEq(fund.balanceOf(user), 100 * USDT);
+        assertEq(fund.totalPendingRedeemShares(), 0);
+        assertEq(fund.epochRedeemShares(requestId), 0);
+        assertEq(fund.firstRedeemRequest(user), 0);
+    }
+
+    function testLiquidityVaultCanDifferFromOwner() public {
+        usdt.mint(liquidityVault, 1_000 * USDT);
+
+        vm.prank(liquidityVault);
+        usdt.approve(address(fund), type(uint256).max);
+
+        vm.prank(owner);
+        fund.setLiquidityVault(liquidityVault);
+
+        _depositSettleAndClaim(user, 100 * USDT, 1e18);
+
+        assertEq(fund.liquidityVault(), liquidityVault);
+        assertEq(usdt.balanceOf(liquidityVault), 1_100 * USDT);
+        assertEq(usdt.balanceOf(owner), 1_000 * USDT);
+
+        vm.prank(user);
+        uint256 redeemRequestId = fund.requestRedeem(50 * USDT);
+
+        _settle(1e18);
+
+        assertEq(fund.totalClaimableRedeemAssets(), 50 * USDT);
+        assertEq(usdt.balanceOf(address(fund)), 50 * USDT);
+        assertEq(usdt.balanceOf(liquidityVault), 1_050 * USDT);
+
+        vm.prank(user);
+        fund.claimRedeem(redeemRequestId);
+
+        assertEq(usdt.balanceOf(user), 950 * USDT);
+    }
+
+    function testSettlementSurplusIsPulledByLiquidityVault() public {
+        vm.prank(user);
+        fund.requestDeposit(100 * USDT);
+
+        vm.prank(owner);
+        fund.settleEpoch(1e18);
+
+        assertEq(fund.pendingLiquidityAssets(), 100 * USDT);
+        assertEq(usdt.balanceOf(owner), 1_000 * USDT);
+        assertEq(usdt.balanceOf(address(fund)), 100 * USDT);
+
+        vm.prank(owner);
+        uint256 assets = fund.claimLiquidityAssets();
+
+        assertEq(assets, 100 * USDT);
+        assertEq(fund.pendingLiquidityAssets(), 0);
+        assertEq(usdt.balanceOf(owner), 1_100 * USDT);
+    }
+
+    function testUnclaimedLiquiditySurplusCanFundLaterRedeems() public {
+        vm.prank(user);
+        uint256 depositRequestId = fund.requestDeposit(100 * USDT);
+
+        vm.prank(owner);
+        fund.settleEpoch(1e18);
+
+        vm.prank(user);
+        fund.claimDeposit(depositRequestId);
+
+        vm.prank(user);
+        fund.requestRedeem(50 * USDT);
+
+        vm.prank(owner);
+        usdt.approve(address(fund), 0);
+
+        vm.prank(owner);
+        fund.settleEpoch(1e18);
+
+        assertEq(fund.pendingLiquidityAssets(), 50 * USDT);
+        assertEq(fund.totalClaimableRedeemAssets(), 50 * USDT);
+    }
+
+    function testDepositLimitIncludesPendingDeposits() public {
+        vm.prank(owner);
+        fund.setDepositLimit(150 * USDT);
+
+        vm.prank(user);
+        fund.requestDeposit(100 * USDT);
+
+        assertEq(fund.maxDeposit(user), 0);
+        assertEq(fund.maxRequestDeposit(user), 50 * USDT);
+
+        vm.prank(user2);
+        vm.expectRevert(HedgeFund.DepositLimitExceeded.selector);
+        fund.requestDeposit(51 * USDT);
+    }
+
+    function testDepositLimitIncludesClaimableRedeemAssets() public {
+        vm.prank(owner);
+        fund.setDepositLimit(150 * USDT);
+
+        _depositSettleAndClaim(user, 100 * USDT, 1e18);
+
+        vm.prank(user);
+        fund.requestRedeem(50 * USDT);
+
+        _settle(1e18);
+
+        assertEq(fund.totalAssets(), 50 * USDT);
+        assertEq(fund.totalClaimableRedeemAssets(), 50 * USDT);
+        assertEq(fund.maxRequestDeposit(user2), 50 * USDT);
+    }
+
+    function testControllerActiveEpochListSkipsOtherSettledEpochs() public {
+        vm.prank(user);
+        uint256 firstRequestId = fund.requestDeposit(10 * USDT);
+
+        _settle(1e18);
+
+        for (uint256 i; i < 3; i++) {
+            vm.prank(user2);
+            fund.requestDeposit(1 * USDT);
+            _settle(1e18);
         }
-        assertEq(found, 2);
-        assertEq(order[0], depositSig);
-        assertEq(order[1], withdrawSig);
+
+        vm.prank(user);
+        uint256 secondRequestId = fund.requestDeposit(20 * USDT);
+
+        _settle(1e18);
+
+        assertEq(fund.maxDeposit(user), 30 * USDT);
+
+        vm.prank(user);
+        fund.claimDeposit(firstRequestId);
+
+        assertEq(fund.firstDepositRequest(user), secondRequestId);
+
+        vm.prank(user);
+        fund.claimDeposit(secondRequestId);
+
+        assertEq(fund.balanceOf(user), 30 * USDT);
+        assertEq(fund.firstDepositRequest(user), 0);
     }
 
-    function testPreviewOwner() public {
-        uint256 amount = 100 * USDT_DECIMALS;
+    function testOperatorCanClaimButNotRequestDeposit() public {
+        vm.prank(user);
+        fund.setOperator(operator, true);
+
+        vm.prank(operator);
+        vm.expectRevert(HedgeFund.NotRequestOwner.selector);
+        fund.requestDeposit(100 * USDT, user, user);
 
         vm.prank(user);
-        fund.deposit(amount);
+        uint256 depositRequestId = fund.requestDeposit(100 * USDT);
 
-        (, int256 deltaBefore,,) = fund.preview(amount);
-        int256 expectedNegative = -SafeCast.toInt256(amount);
-        assertEq(deltaBefore, expectedNegative);
+        _settle(1e18);
 
-        vm.prank(owner);
-        fund.contributeEpoch(0);
+        vm.prank(operator);
+        uint256 shares = fund.claimDeposit(depositRequestId, receiver, user);
 
-        vm.prank(user);
-        fund.claim();
-
-        uint256 shares = fund.balanceOf(user);
-        uint256 withdrawShares = shares / 2;
-
-        vm.prank(user);
-        fund.withdraw(withdrawShares);
-
-        (, int256 deltaAfter,,) = fund.preview(amount);
-        int256 expectedPositive = SafeCast.toInt256(amount / 2);
-        assertEq(deltaAfter, expectedPositive);
+        assertEq(shares, 100 * USDT);
+        assertEq(fund.balanceOf(receiver), 100 * USDT);
     }
 
-    function testManagementFeeAccruesOverTime() public {
-        uint256 amount = 100 * USDT_DECIMALS;
-
+    function testOnlyOwnerCanSettleAndPriceCannotBeZero() public {
         vm.prank(user);
-        fund.deposit(amount);
+        vm.expectRevert();
+        fund.settleEpoch(1e18);
 
         vm.prank(owner);
-        fund.contributeEpoch(0);
-
-        vm.prank(user);
-        fund.claim();
-
-        uint256 supply = fund.totalSupply();
-        assertEq(supply, amount * ASSET_SCALE);
-
-        uint64 epochBefore = fund.currentEpoch();
-        uint256 interval = 1 weeks;
-        vm.warp(block.timestamp + interval);
-
-        uint256 nav = amount;
-        uint256 managementRate = Math.mulDiv(MANAGEMENT_FEE_WAD, interval, YEAR);
-        (
-            uint256 expectedSharePrice,
-            uint256 expectedManagementShares,
-            uint256 expectedManagementValue,
-            uint256 supplyAfterManagement
-        ) = _computeManagementOutcome(supply, nav, managementRate);
-
-        uint64 nextEpoch = epochBefore + 1;
-        uint32 expectedTimestamp = SafeCast.toUint32(block.timestamp);
-        uint256 expectedHighWater = PRICE_SCALE;
-
-        vm.expectEmit(true, false, false, true, address(fund));
-        emit HedgeFund.EpochContributed(
-            nextEpoch,
-            nav,
-            expectedSharePrice,
-            expectedHighWater,
-            expectedTimestamp,
-            0,
-            expectedManagementValue,
-            0,
-            expectedManagementShares,
-            0
-        );
-
-        vm.prank(owner);
-        fund.contributeEpoch(nav);
-
-        (uint256 sharePriceAfter,) = fund.epochs(fund.currentEpoch());
-        assertEq(fund.currentEpoch(), nextEpoch);
-        assertEq(sharePriceAfter, expectedSharePrice);
-        assertEq(fund.balanceOf(owner), expectedManagementShares);
-        assertEq(fund.totalSupply(), supplyAfterManagement);
-
-        uint256 investorValue = Math.mulDiv(supply, sharePriceAfter, PRICE_SCALE) / ASSET_SCALE;
-        assertApproxEqAbs(investorValue, nav - expectedManagementValue, 1);
+        vm.expectRevert(HedgeFund.InvalidSharePrice.selector);
+        fund.settleEpoch(0);
     }
 
-    function testPerformanceFeeOnProfit() public {
-        uint256 amount = 100 * USDT_DECIMALS;
-
-        vm.prank(user);
-        fund.deposit(amount);
-
-        vm.prank(owner);
-        fund.contributeEpoch(0);
-
-        vm.prank(user);
-        fund.claim();
-
-        uint256 supply = fund.totalSupply();
-        uint64 epochBefore = fund.currentEpoch();
-
-        uint256 nav = 150 * USDT_DECIMALS;
-        (
-            uint256 expectedSharePrice,
-            uint256 expectedPerformanceShares,
-            uint256 expectedPerformanceValue,
-            uint256 supplyAfterPerformance
-        ) = _computePerformanceOutcome(supply, PRICE_SCALE, nav);
-
-        uint64 nextEpoch = epochBefore + 1;
-        uint32 expectedTimestamp = SafeCast.toUint32(block.timestamp);
-        uint256 expectedHighWater = expectedSharePrice;
-
-        vm.expectEmit(true, false, false, true, address(fund));
-        emit HedgeFund.EpochContributed(
-            nextEpoch,
-            nav,
-            expectedSharePrice,
-            expectedHighWater,
-            expectedTimestamp,
-            0,
-            0,
-            expectedPerformanceValue,
-            0,
-            expectedPerformanceShares
-        );
-
-        vm.prank(owner);
-        fund.contributeEpoch(nav);
-
-        (uint256 sharePriceAfter,) = fund.epochs(fund.currentEpoch());
-        assertEq(fund.currentEpoch(), nextEpoch);
-        assertEq(sharePriceAfter, expectedSharePrice);
-        assertEq(fund.balanceOf(owner), expectedPerformanceShares);
-        assertEq(fund.totalSupply(), supplyAfterPerformance);
-
-        uint256 investorValue = Math.mulDiv(supply, sharePriceAfter, PRICE_SCALE) / ASSET_SCALE;
-        assertApproxEqAbs(investorValue, nav - expectedPerformanceValue, 1);
-    }
-
-    function testHighWaterMarkGatesPerformanceFee() public {
-        vm.prank(owner);
-        fund.setFees(MANAGEMENT_FEE_WAD, PERFORMANCE_FEE_WAD);
-
-        uint256 amount = 100 * USDT_DECIMALS;
-        vm.prank(user);
-        fund.deposit(amount);
-
-        vm.prank(owner);
-        fund.contributeEpoch(0);
-
-        vm.prank(user);
-        fund.claim();
-
-        assertEq(fund.highWaterMark(), PRICE_SCALE);
-        assertEq(fund.balanceOf(owner), 0);
-
-        vm.prank(owner);
-        fund.contributeEpoch(150 * USDT_DECIMALS);
-
-        uint256 afterFirstProfit = fund.balanceOf(owner);
-        assertGt(afterFirstProfit, 0);
-        uint256 recordedHighWater = fund.highWaterMark();
-        (uint256 sharePriceAfterProfit,) = fund.epochs(fund.currentEpoch());
-        assertEq(recordedHighWater, sharePriceAfterProfit);
-
-        vm.prank(owner);
-        fund.contributeEpoch(120 * USDT_DECIMALS);
-        assertEq(fund.balanceOf(owner), afterFirstProfit);
-        assertEq(fund.highWaterMark(), recordedHighWater);
-
-        vm.prank(owner);
-        fund.contributeEpoch(140 * USDT_DECIMALS);
-        assertEq(fund.balanceOf(owner), afterFirstProfit);
-        assertEq(fund.highWaterMark(), recordedHighWater);
-
-        vm.prank(owner);
-        fund.contributeEpoch(200 * USDT_DECIMALS);
-        uint256 finalShares = fund.balanceOf(owner);
-        assertGt(finalShares, afterFirstProfit);
-        (uint256 latestSharePrice,) = fund.epochs(fund.currentEpoch());
-        assertEq(fund.highWaterMark(), latestSharePrice);
-    }
-
-    function _computeManagementOutcome(uint256 supply, uint256 nav, uint256 rate)
+    function _depositSettleAndClaim(address account, uint256 assets, uint256 price)
         internal
-        pure
-        returns (uint256 sharePrice, uint256 mintedShares, uint256 mintedValue, uint256 supplyAfter)
+        returns (uint256 requestId)
     {
-        if (rate >= PRICE_SCALE) {
-            rate = PRICE_SCALE - 1;
-        }
+        vm.prank(account);
+        requestId = fund.requestDeposit(assets);
 
-        sharePrice = Math.mulDiv(nav * ASSET_SCALE, PRICE_SCALE, supply);
-        mintedShares = 0;
-        supplyAfter = supply;
+        _settle(price);
 
-        if (sharePrice > 0 && rate > 0) {
-            uint256 scaleAfter = PRICE_SCALE - rate;
-            sharePrice = Math.mulDiv(sharePrice, scaleAfter, PRICE_SCALE);
-            mintedShares = Math.mulDiv(supplyAfter, rate, scaleAfter);
-            supplyAfter += mintedShares;
-        }
-
-        mintedValue = _sharesToAssetsTest(mintedShares, sharePrice);
-        return (sharePrice, mintedShares, mintedValue, supplyAfter);
+        vm.prank(account);
+        fund.claimDeposit(requestId);
     }
 
-    function _computePerformanceOutcome(uint256 supply, uint256 baseSharePrice, uint256 nav)
-        internal
-        pure
-        returns (uint256 sharePrice, uint256 mintedShares, uint256 mintedValue, uint256 supplyAfter)
-    {
-        sharePrice = Math.mulDiv(nav * ASSET_SCALE, PRICE_SCALE, supply);
-        mintedShares = 0;
-        supplyAfter = supply;
-
-        if (sharePrice > baseSharePrice) {
-            uint256 profitPerShare = sharePrice - baseSharePrice;
-            uint256 feePerShare = Math.mulDiv(profitPerShare, PERFORMANCE_FEE_WAD, PRICE_SCALE);
-
-            if (feePerShare >= sharePrice) {
-                feePerShare = sharePrice == 0 ? 0 : sharePrice - 1;
-            }
-
-            if (feePerShare > 0) {
-                sharePrice -= feePerShare;
-                mintedShares = Math.mulDiv(supplyAfter, feePerShare, sharePrice);
-                supplyAfter += mintedShares;
-            }
+    function _settle(uint256 price) internal {
+        vm.prank(owner);
+        fund.settleEpoch(price);
+        if (fund.pendingLiquidityAssets() != 0) {
+            vm.prank(fund.liquidityVault());
+            fund.claimLiquidityAssets();
         }
-
-        mintedValue = _sharesToAssetsTest(mintedShares, sharePrice);
-        return (sharePrice, mintedShares, mintedValue, supplyAfter);
-    }
-
-    function _sharesToAssetsTest(uint256 shares, uint256 sharePrice) internal pure returns (uint256) {
-        if (shares == 0 || sharePrice == 0) {
-            return 0;
-        }
-        return Math.mulDiv(shares, sharePrice, PRICE_SCALE * ASSET_SCALE);
-    }
-
-    function _setBalance(address to, uint256 amount) internal {
-        deal(address(usdt), to, amount, false);
-    }
-
-    function _setAllowance(address _owner, address _spender, uint256 _amount) internal {
-        uint256 slot =
-            stdstore.target(address(usdt)).sig("allowance(address,address)").with_key(_owner).with_key(_spender).find();
-        vm.store(address(usdt), bytes32(slot), bytes32(_amount));
-    }
-
-    function _makeUser(string memory label_, uint256 amount) internal returns (address userAddr) {
-        userAddr = makeAddr(label_);
-        if (userAddr.code.length != 0) {
-            vm.etch(userAddr, "");
-        }
-        _setBalance(userAddr, amount);
-        _setAllowance(userAddr, address(fund), type(uint256).max);
     }
 }
