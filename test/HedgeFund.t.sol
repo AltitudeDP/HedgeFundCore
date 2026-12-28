@@ -2,6 +2,7 @@
 pragma solidity 0.8.26;
 
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {IERC7540Deposit, IERC7540Operator, IERC7540Redeem} from "forge-std/interfaces/IERC7540.sol";
 import {IERC7575} from "forge-std/interfaces/IERC7575.sol";
@@ -560,6 +561,53 @@ contract HedgeFundTest is Test {
 
         assertEq(fund.balanceOf(user), 30 * USDT);
         assertEq(fund.firstDepositRequest(user), 0);
+    }
+
+    function testDepositSpansRequestsAtDifferentEpochPrices() public {
+        vm.prank(user);
+        uint256 first = fund.requestDeposit(10 * USDT);
+        _settle(1e18);
+
+        vm.prank(user2);
+        uint256 other = fund.requestDeposit(1 * USDT);
+        _settle(1e18);
+
+        vm.prank(user);
+        uint256 second = fund.requestDeposit(25 * USDT);
+        _settle(125e16);
+
+        assertEq(fund.claimableDepositRequest(first, user), 10 * USDT);
+        assertEq(fund.claimableDepositRequest(second, user), 25 * USDT);
+        assertEq(fund.maxMint(user), 30 * USDT);
+
+        // 10 assets at 1 and 5 at 1.25 give the receiver 10 + 4 shares.
+        vm.recordLogs();
+        vm.prank(user);
+        uint256 shares = fund.deposit(15 * USDT, receiver);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+
+        assertEq(shares, 14 * USDT);
+        assertEq(fund.balanceOf(receiver), shares);
+        assertEq(fund.claimableDepositRequest(first, user), 0);
+        assertEq(fund.claimableDepositRequest(second, user), 20 * USDT);
+        assertEq(fund.firstDepositRequest(user), second);
+        assertEq(fund.maxDeposit(user), 20 * USDT);
+        assertEq(fund.maxMint(user), 16 * USDT);
+        assertEq(fund.claimableDepositRequest(other, user2), 1 * USDT);
+        assertEq(fund.totalClaimableDepositShares(), 17 * USDT);
+
+        uint256 deposits;
+        for (uint256 i; i < logs.length; i++) {
+            Vm.Log memory entry = logs[i];
+            if (entry.emitter != address(fund) || entry.topics.length == 0) continue;
+            if (entry.topics[0] != IERC7575.Deposit.selector) continue;
+            deposits++;
+            assertEq(entry.topics.length, 3);
+            assertEq(entry.topics[1], bytes32(uint256(uint160(user))));
+            assertEq(entry.topics[2], bytes32(uint256(uint160(receiver))));
+            assertEq(entry.data, abi.encode(15 * USDT, shares));
+        }
+        assertEq(deposits, 1);
     }
 
     function testOperatorCanClaimButNotRequestDeposit() public {
